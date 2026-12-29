@@ -77998,7 +77998,7 @@ function applyCollapse(params) {
   };
 }
 function applyCatchHandling(params) {
-  const { edges, mode, nodes: nodes5, startStateId } = params;
+  const { edges, mode, nodes: nodes5, removedContainerIds = /* @__PURE__ */ new Map(), startStateId } = params;
   if (mode === "show") return {
     edges,
     nodes: nodes5
@@ -78033,6 +78033,7 @@ function applyCatchHandling(params) {
     const source = nodesById.get(edge.from);
     if (source && MAP_IO_NODE_TYPES.has(source.type) && reachableIds.has(edge.to)) reachableIds.add(edge.from);
   }
+  for (const [removedId, containerId] of removedContainerIds) if (containerId === void 0 || reachableIds.has(containerId)) reachableIds.add(removedId);
   const survivingNodes = nodes5.filter((node) => reachableIds.has(node.id));
   const survivingIds = new Set(survivingNodes.map((node) => node.id));
   return {
@@ -79596,7 +79597,7 @@ var MermaidRenderer = class {
   }
 };
 function buildDiagramGraph(params) {
-  const { definition, options } = params;
+  const { definition, options, removedContainerIds } = params;
   const parsed = parseAsl({
     definition,
     options
@@ -79605,6 +79606,7 @@ function buildDiagramGraph(params) {
     edges: parsed.edges,
     mode: options.catchHandling,
     nodes: parsed.nodes,
+    removedContainerIds,
     startStateId: parsed.startId
   });
   return {
@@ -79764,6 +79766,7 @@ function computeStateDiff(beforeAsl, afterAsl) {
   const ownChanges = [];
   const removed = [];
   const unchanged = [];
+  const removedContainerIds = /* @__PURE__ */ new Map();
   const removedStates = {};
   const buckets = {
     added,
@@ -79775,7 +79778,11 @@ function computeStateDiff(beforeAsl, afterAsl) {
     const id = resolver.resolve(scopeFor(steps), name);
     buckets[status].push(id);
     if (ownChange) ownChanges.push(id);
-    if (removedState) removedStates[id] = removedState;
+    if (removedState) {
+      const container = steps.at(-1);
+      removedContainerIds.set(id, container && resolver.resolve(scopeFor(steps.slice(0, -1)), container.containerName));
+      removedStates[id] = removedState;
+    }
   }
   return {
     added,
@@ -79783,6 +79790,7 @@ function computeStateDiff(beforeAsl, afterAsl) {
     modified,
     ownChanges,
     removed,
+    removedContainerIds,
     removedStates,
     unchanged
   };
@@ -79831,7 +79839,8 @@ function generateMermaidDiff(params) {
   const mergedOptions = mergeOptions(options);
   const { edges, nodes: nodes5 } = buildDiagramGraph({
     definition: mergedAsl,
-    options: mergedOptions
+    options: mergedOptions,
+    removedContainerIds: diff.removedContainerIds
   });
   const { nodeAnnotations, statusByNodeId } = computeDiffStyling({
     diff,
