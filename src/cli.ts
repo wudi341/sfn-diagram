@@ -2,10 +2,11 @@ import {
     existsSync,
     mkdirSync,
     readFileSync,
+    realpathSync,
     statSync,
     writeFileSync,
 } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs as parseArgsFromNode } from 'node:util';
 import type { SFNClient } from '@aws-sdk/client-sfn';
 import {
@@ -2486,6 +2487,17 @@ interface TemplateFileRead {
 /** How long a burst of filesystem events is allowed to settle before re-rendering. */
 const WATCH_DEBOUNCE_MS = 100;
 
+/** A glob may report the destination of a symlink rather than the output named by -o. */
+function watchOutputKey(path: string): string {
+    const absolute = resolve(path);
+    try {
+        return realpathSync.native(absolute);
+    } catch {
+        // A new output need not exist yet, and a watch event can name a deleted file.
+        return absolute;
+    }
+}
+
 /** Parameters for {@link runWatch}. */
 interface RunWatchParams {
     /** The parsed command line. */
@@ -2534,9 +2546,9 @@ async function runWatch(params: RunWatchParams): Promise<number> {
     let configPath: string | null = null;
     try {
         configPath =
-            args.config ??
-            discoverConfigPath({ startDir: process.cwd() }) ??
-            null;
+            args.config === null
+                ? discoverConfigPath({ startDir: process.cwd() })
+                : resolve(args.config);
     } catch {
         // Discovery is best-effort; a config that cannot even be located is simply
         // not watched, and the render below reports whatever the real problem is.
@@ -2587,6 +2599,7 @@ async function runWatch(params: RunWatchParams): Promise<number> {
 
     const globRoots = globWatchRoots(args);
     const outputs = new Set<string>();
+    if (globRoots.length > 0 && args.output !== null) outputs.add(watchOutputKey(args.output));
     const batch = {
         args,
         cache,
@@ -2661,7 +2674,9 @@ async function runWatch(params: RunWatchParams): Promise<number> {
                 const handle = watch({
                     // A catch-up write inside the glob root would trigger itself forever.
                     onEvent: ({ path }) => {
-                        if (!outputs.has(resolve(path))) onEvent({ path });
+                        if (outputs.size === 0 || !outputs.has(watchOutputKey(path))) {
+                            onEvent({ path });
+                        }
                     },
                     target,
                 });
@@ -2714,19 +2729,9 @@ function isBatchWideTarget(params: IsBatchWideTargetParams): boolean {
             ? args.execution
             : null,
     ].filter((candidate): candidate is string => candidate !== null);
-    const changed = toPosix(path);
-    return batchWide.some((candidate) => {
-        const target = toPosix(candidate);
-        // A config file is watched by the absolute path it was loaded from, while an
-        // event may name it relatively, so a suffix match is needed - but only on a
-        // whole segment boundary, or `a.json` would be read as a change to
-        // `data.json`.
-        return (
-            target === changed ||
-            target.endsWith(`/${changed}`) ||
-            changed.endsWith(`/${target}`)
-        );
-    });
+    // The loaded config is absolute, but an event can name ./opt.json.
+    const changed = resolve(toPosix(path));
+    return batchWide.some((candidate) => resolve(toPosix(candidate)) === changed);
 }
 
 /** Parameters for {@link inputsToRerender}. */
@@ -2805,9 +2810,8 @@ function isUnderAnyRoot(params: IsUnderAnyRootParams): boolean {
     const { path, roots } = params;
     const candidate = toPosix(path);
     return roots.some((root) => {
-        if (root === '.') return true;
-        const prefix = toPosix(root);
-        return candidate === prefix || candidate.startsWith(`${prefix}/`);
+        const fromRoot = relative(toPosix(root), candidate);
+        return fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`) && !isAbsolute(fromRoot);
     });
 }
 
@@ -2888,11 +2892,8 @@ export function collectWatchTargets(
             targets.push(source.path);
         }
     }
-    // Template files are absolute, so the roots are compared resolved; a `'.'` root would
-    // otherwise cover a `../` DefinitionUri it does not watch.
-    const resolvedRoots = roots.map((root) => resolve(root));
     for (const file of templateFiles) {
-        if (!isUnderAnyRoot({ path: resolve(file), roots: resolvedRoots })) {
+        if (!isUnderAnyRoot({ path: file, roots })) {
             targets.push(file);
         }
     }
@@ -2969,7 +2970,8 @@ interface RenderResolvedBatchResult {
 async function renderResolvedBatch(
     params: RenderResolvedBatchParams,
 ): Promise<RenderResolvedBatchResult> {
-    const { args, cache, onTemplateFileRead, only, readText = readTextFile } = params;
+    const { args, cache, onTemplateFileRead, only, readText = readTextFile, watchOutputs } =
+        params;
     /** Returned alongside every early exit so a failed pass still says what to watch. */
     const watchTargets: string[] = [];
 
@@ -3159,6 +3161,9 @@ async function renderResolvedBatch(
         try {
             const expanded = expandInputs({
                 cwd: process.cwd(),
+                excludeMatch: watchOutputs?.size
+                    ? (path) => watchOutputs.has(watchOutputKey(path))
+                    : undefined,
                 patterns: args.inputs,
             });
             for (const path of expanded) {
@@ -3443,12 +3448,6 @@ async function renderResolvedBatch(
     // directory rather than its matches, so a file created later fires an event too.
     watchTargets.push(...collectWatchTargets({ args, configPath, sources }));
 
-    if (params.watchOutputs !== undefined) {
-        params.watchOutputs.clear();
-        if (args.output !== null) params.watchOutputs.add(resolve(args.output));
-        for (const { output } of planned ?? []) params.watchOutputs.add(resolve(output));
-    }
-
     const work: Array<{ outputPath: string | null; source: CliInputSource }> =
         sources
             .map((source, index) => ({
@@ -3547,6 +3546,12 @@ async function renderResolvedBatch(
             writeAtomically: false,
         });
         if (code !== EXIT_OK) worstCode = code;
+    }
+    // Resolve after writing: a symlink can point at an SVG this pass just created.
+    if (watchOutputs !== undefined) {
+        watchOutputs.clear();
+        if (args.output !== null) watchOutputs.add(watchOutputKey(args.output));
+        for (const { output } of planned ?? []) watchOutputs.add(watchOutputKey(output));
     }
     if (checkReport !== null) {
         process.stdout.write(`${JSON.stringify({ files: checkReport })}\n`);

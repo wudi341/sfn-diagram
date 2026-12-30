@@ -21,6 +21,7 @@ import {
     readdirSync,
     readFileSync,
     rmSync,
+    symlinkSync,
     writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6166,6 +6167,19 @@ describe('--watch', () => {
             ).toEqual(['machines', 'extra/other.asl.json']);
         });
 
+        it('keeps a literal outside a current-directory glob under watch (#773)', () => {
+            expect(
+                collectWatchTargets({
+                    args: parseArgs(['*.asl.json', '../a.asl.json']),
+                    configPath: null,
+                    sources: [
+                        { kind: 'file', path: 'b.asl.json' },
+                        { kind: 'file', path: '../a.asl.json' },
+                    ],
+                }),
+            ).toEqual(['.', '../a.asl.json']);
+        });
+
         it('does not list a glob match separately from its root', () => {
             expect(
                 collectWatchTargets({
@@ -6255,6 +6269,17 @@ describe('--watch', () => {
                     args: parseArgs(['a.asl.json']),
                     configPath: 'sfn-diagram.config.json',
                     paths: ['sfn-diagram.config.json'],
+                    templateFileReaders: new Map(),
+                }),
+            ).toBeNull();
+        });
+
+        it('redraws the whole batch when an input and ./config change together (#773)', () => {
+            expect(
+                inputsToRerender({
+                    args: parseArgs(['a.asl.json', 'b.asl.json', '--config', './opt.json']),
+                    configPath: resolve('opt.json'),
+                    paths: ['a.asl.json', './opt.json'],
                     templateFileReaders: new Map(),
                 }),
             ).toBeNull();
@@ -6441,18 +6466,31 @@ describe('--watch', () => {
         }
     });
 
-    it('ignores a glob output event but still renders an input with the same prefix (#773)', async () => {
+    it.for(['direct', 'symlink', 'wide glob'])('ignores only the SVG output under a glob: %s (#773)', async (mode, context) => {
         const input = join(tempDir, 'live.svg.asl.json');
         const output = join(tempDir, 'live.svg');
-        writeFileSync(input, passMachine('First'));
+        const destination = mode === 'symlink' ? join(tempDir, 'link.svg') : output;
+        const pattern = join(tempDir, mode === 'wide glob' ? '*' : '*.asl.json');
+        if (mode === 'symlink') {
+            try {
+                symlinkSync(output, destination);
+            } catch (error) {
+                const code = (error as NodeJS.ErrnoException).code;
+                if (process.platform !== 'win32' || code !== 'EPERM') throw error;
+                context.skip('Creating a symlink requires Windows Developer Mode or privileges');
+            }
+        }
+        writeFileSync(input, passMachine('Initial'));
+        saveBeforeWatch(() => writeFileSync(input, passMachine('First')));
         const watch = vi.fn<cliWatch.WatchFactory>(() => ({ close: vi.fn() }));
         const factory = vi.spyOn(cliWatch, 'createFsWatchFactory').mockReturnValue(watch);
         vi.useFakeTimers();
-        const watching = run([join(tempDir, '*.asl.json'), '--watch', '-o', output]);
+        const watching = run([pattern, '--watch', '-o', destination]);
         try {
             await vi.advanceTimersByTimeAsync(500);
             expect(watch).toHaveBeenCalledTimes(1);
             const { onEvent } = watch.mock.calls[0][0];
+            expect(readFileSync(output, 'utf-8')).toContain('First');
             // Only deliver the SVG event. A self-triggered render would pick up Second.
             writeFileSync(input, passMachine('Second'));
             onEvent({ path: output });
