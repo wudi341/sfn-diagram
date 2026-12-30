@@ -35,6 +35,7 @@ import {
     run,
 } from '../src/cli';
 import { toPosix } from '../src/cliInputs';
+import * as cliWatch from '../src/cliWatch';
 import { DagreLayout } from '../src/layout';
 import { lintAsl } from '../src/lint';
 import { REAL_PNG_EXPORT_TIMEOUT_MS } from './pngExportTimeout';
@@ -6423,16 +6424,46 @@ describe('--watch', () => {
             expect(initial).toContain('<svg');
             expect(initial).not.toContain(marker);
             expect(readFileSync(output, 'utf-8')).toContain(marker);
-            const changes = () => errors.filter((line) => line.endsWith(' changed\n'));
-            expect(changes()).toHaveLength(1);
+            // macOS can also report the watched directory itself.
+            const changesTo = (path: string) =>
+                errors.filter((line) => toPosix(line) === `  ${toPosix(path)} changed\n`);
+            expect(changesTo(file)).toHaveLength(1);
             if (file === input) {
                 vi.useRealTimers();
                 writeFileSync(input, passMachine('Third'));
                 await waitFor(() => readFileSync(output, 'utf-8').includes('Third'));
-                // The glob covers the SVG too. Its write must not start another pass.
-                expect(changes().every((line) => line.includes('live.asl.json'))).toBe(true);
             }
+            expect(changesTo(output)).toHaveLength(0);
         } finally {
+            vi.useRealTimers();
+            process.emit('SIGINT');
+            expect(await watching).toBe(0);
+        }
+    });
+
+    it('ignores a glob output event but still renders an input with the same prefix (#773)', async () => {
+        const input = join(tempDir, 'live.svg.asl.json');
+        const output = join(tempDir, 'live.svg');
+        writeFileSync(input, passMachine('First'));
+        const watch = vi.fn<cliWatch.WatchFactory>(() => ({ close: vi.fn() }));
+        const factory = vi.spyOn(cliWatch, 'createFsWatchFactory').mockReturnValue(watch);
+        vi.useFakeTimers();
+        const watching = run([join(tempDir, '*.asl.json'), '--watch', '-o', output]);
+        try {
+            await vi.advanceTimersByTimeAsync(500);
+            expect(watch).toHaveBeenCalledTimes(1);
+            const { onEvent } = watch.mock.calls[0][0];
+            // Only deliver the SVG event. A self-triggered render would pick up Second.
+            writeFileSync(input, passMachine('Second'));
+            onEvent({ path: output });
+            await vi.advanceTimersByTimeAsync(500);
+            expect(readFileSync(output, 'utf-8')).toContain('First');
+
+            onEvent({ path: input });
+            await vi.advanceTimersByTimeAsync(500);
+            expect(readFileSync(output, 'utf-8')).toContain('Second');
+        } finally {
+            factory.mockRestore();
             vi.useRealTimers();
             process.emit('SIGINT');
             expect(await watching).toBe(0);
