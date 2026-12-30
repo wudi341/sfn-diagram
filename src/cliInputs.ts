@@ -156,6 +156,8 @@ function walkFiles(params: WalkFilesParams): string[] {
 export interface ExpandInputsParams {
     /** Directory patterns are resolved against. */
     cwd: string;
+    /** Ignore known watch outputs in glob matches only, never in literal arguments. */
+    excludeMatch?: (path: string) => boolean;
     /** The positionals, in the order given. */
     patterns: string[];
 }
@@ -175,6 +177,7 @@ export interface ExpandInputsParams {
  *
  * @param params - Expansion parameters
  * @param params.cwd - Directory patterns are resolved against
+ * @param params.excludeMatch - Optional predicate for omitting a glob match
  * @param params.patterns - The positionals, in the order given
  *
  * @returns The input paths, de-duplicated, keeping first-seen order.
@@ -219,8 +222,10 @@ export function expandInputs(params: ExpandInputsParams): string[] {
             // off limits; without it no pattern would match a path with a dotted
             // segment, so `.github/workflows/machine.asl.json` would be walked and
             // then silently discarded.
-            .filter((candidate) =>
-                minimatch(candidate, normalized, { dot: true }),
+            .filter(
+                (candidate) =>
+                    minimatch(candidate, normalized, { dot: true }) &&
+                    !params.excludeMatch?.(candidate),
             )
             .sort();
         if (matched.length > 0) {

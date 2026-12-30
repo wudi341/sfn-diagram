@@ -2,10 +2,11 @@ import {
     existsSync,
     mkdirSync,
     readFileSync,
+    realpathSync,
     statSync,
     writeFileSync,
 } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs as parseArgsFromNode } from 'node:util';
 import type { SFNClient } from '@aws-sdk/client-sfn';
 import {
@@ -1521,16 +1522,24 @@ function describeSource(source: CliInputSource): string {
     }
 }
 
+/** Keep the original text for watch comparisons, before any parser strips a BOM. */
+function readTextFile(path: string): string {
+    return readFileSync(resolve(path), 'utf-8');
+}
+
+type LoadSourceParams = Pick<RenderOneInputParams, 'readText' | 'source'>;
+
 /**
  * Read one source's raw definition: a file, stdin, or a live state machine.
  *
- * @param source - The source to load.
+ * @param params - The source to load and an optional reader for local files.
  *
  * @returns The raw ASL (or CloudFormation template) text.
  *
  * @throws {CliAwsError} When an `aws` source could not be fetched.
  */
-async function loadSource(source: CliInputSource): Promise<string> {
+async function loadSource(params: LoadSourceParams): Promise<string> {
+    const { readText = readTextFile, source } = params;
     switch (source.kind) {
         case 'aws':
             return fetchStateMachineDefinition({
@@ -1542,7 +1551,7 @@ async function loadSource(source: CliInputSource): Promise<string> {
         // whether it is a template at all.
         case 'file':
             try {
-                return stripBom(readFileSync(resolve(source.path), 'utf-8'));
+                return stripBom(readText(source.path));
             } catch (error) {
                 if ((error as NodeJS.ErrnoException).code === 'EISDIR') {
                     throw new Error(
@@ -2068,6 +2077,8 @@ interface RenderOneInputParams {
     options: ResolvedCliOptions;
     /** Where this input's output goes, or `null` for stdout. */
     outputPath: string | null;
+    /** Reader for local input files, shared with the rest of the batch. */
+    readText?: (path: string) => string;
     /**
      * Whether to print what depends only on the definition and the `--diff` baseline:
      * template and Terraform extraction warnings, and the diff summary. `--follow`
@@ -2144,7 +2155,7 @@ async function renderOneInput(params: RenderOneInputParams): Promise<number> {
 
     let aslSource: string;
     try {
-        aslSource = definitionText ?? (await loadSource(source));
+        aslSource = definitionText ?? (await loadSource(params));
     } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         // An AWS failure already reads "Failed to fetch state machine <arn> from
@@ -2476,6 +2487,17 @@ interface TemplateFileRead {
 /** How long a burst of filesystem events is allowed to settle before re-rendering. */
 const WATCH_DEBOUNCE_MS = 100;
 
+/** A glob may report the destination of a symlink rather than the output named by -o. */
+function watchOutputKey(path: string): string {
+    const absolute = resolve(path);
+    try {
+        return realpathSync.native(absolute);
+    } catch {
+        // A new output need not exist yet, and a watch event can name a deleted file.
+        return absolute;
+    }
+}
+
 /** Parameters for {@link runWatch}. */
 interface RunWatchParams {
     /** The parsed command line. */
@@ -2524,9 +2546,9 @@ async function runWatch(params: RunWatchParams): Promise<number> {
     let configPath: string | null = null;
     try {
         configPath =
-            args.config ??
-            discoverConfigPath({ startDir: process.cwd() }) ??
-            null;
+            args.config === null
+                ? discoverConfigPath({ startDir: process.cwd() })
+                : resolve(args.config);
     } catch {
         // Discovery is best-effort; a config that cannot even be located is simply
         // not watched, and the render below reports whatever the real problem is.
@@ -2555,26 +2577,43 @@ async function runWatch(params: RunWatchParams): Promise<number> {
         readers.add(readBy);
         templateFileReaders.set(key, readers);
     };
-    /**
-     * Whether a file a template read has been saved since. Such a file is only known, and so
-     * only watched, once a render has read it (#754). Compares contents, because a timestamp
-     * can be too coarse to tell two quick saves apart.
-     */
+    // Direct files need a snapshot only on the first pass. Keep the spelling used
+    // by expandInputs so a changed glob match can be re-rendered on its own.
+    const startupReads = new Map<string, { path: string; text: string }>();
+    /** Compare contents after opening the watch: two saves can share a timestamp. */
     const hasChangedSinceRead = ({ target }: { target: string }): boolean => {
-        const firstText = templateFileTexts.get(toPosix(target));
-        if (firstText === undefined) return false;
+        const path = resolve(target);
+        const key = toPosix(path);
+        const direct = startupReads.get(key);
+        startupReads.delete(key);
+        const firstText = templateFileTexts.get(key);
         try {
-            return createTemplateFileReader({ templatePath: target })({ path: target }) !== firstText;
+            if (direct !== undefined && readTextFile(direct.path) !== direct.text) return true;
+            if (firstText === undefined) return false;
+            return createTemplateFileReader({ templatePath: path })({ path }) !== firstText;
         } catch {
             // Gone or unreadable now, which the next render reports.
             return true;
         }
     };
-    const first = await renderResolvedBatch({
+
+    const globRoots = globWatchRoots(args);
+    const outputs = new Set<string>();
+    const batch = {
         args,
         cache,
         onTemplateFileRead: recordRead,
+        watchOutputs: globRoots.length > 0 ? outputs : undefined,
+    };
+    const first = await renderResolvedBatch({
+        ...batch,
         only: null,
+        readText: (path) => {
+            const text = readTextFile(path);
+            const key = toPosix(resolve(path));
+            if (!startupReads.has(key)) startupReads.set(key, { path, text });
+            return text;
+        },
     });
     // A usage error is about the command line, which watching cannot change. Every
     // other failure is a file problem, and watching is how you fix those - so only
@@ -2597,6 +2636,14 @@ async function runWatch(params: RunWatchParams): Promise<number> {
 
     process.stderr.write(`watching ${targets.length} path(s); Ctrl-C to stop\n`);
 
+    const watch = createFsWatchFactory({
+        onError: ({ target }) => {
+            process.stderr.write(
+                `  watch on ${target} failed; it will not report further ` +
+                    'changes\n',
+            );
+        },
+    });
     try {
         await watchPaths({
             debounceMs: WATCH_DEBOUNCE_MS,
@@ -2611,12 +2658,7 @@ async function runWatch(params: RunWatchParams): Promise<number> {
                 for (const path of paths) {
                     process.stderr.write(`  ${path} changed\n`);
                 }
-                const pass = await renderResolvedBatch({
-                    args,
-                    cache,
-                    onTemplateFileRead: recordRead,
-                    only,
-                });
+                const pass = await renderResolvedBatch({ ...batch, only });
                 // A template edited to point at a new DefinitionUri file read it just
                 // now; watch it from here on. Targets already watched are skipped.
                 addTargets({ targets: pass.watchTargets });
@@ -2627,14 +2669,26 @@ async function runWatch(params: RunWatchParams): Promise<number> {
             },
             signal: controller.signal,
             targets,
-            watch: createFsWatchFactory({
-                onError: ({ target }) => {
-                    process.stderr.write(
-                        `  watch on ${target} failed; it will not report further ` +
-                            'changes\n',
-                    );
-                },
-            }),
+            watch: ({ onEvent, target }) => {
+                if (!globRoots.includes(target)) return watch({ onEvent, target });
+                const handle = watch({
+                    // A catch-up write inside the glob root would trigger itself forever.
+                    onEvent: ({ path }) => {
+                        if (outputs.size === 0 || !outputs.has(watchOutputKey(path))) {
+                            onEvent({ path });
+                        }
+                    },
+                    target,
+                });
+                // A recursive watch never opens a separate watch for each match.
+                // Report the changed files, not the root, to keep the batch selective.
+                const roots = [resolve(target)];
+                for (const [file, { path }] of startupReads) {
+                    if (!isUnderAnyRoot({ path: file, roots })) continue;
+                    if (hasChangedSinceRead({ target: path })) onEvent({ path });
+                }
+                return handle;
+            },
         });
     } finally {
         process.off('SIGINT', onInterrupt);
@@ -2675,19 +2729,9 @@ function isBatchWideTarget(params: IsBatchWideTargetParams): boolean {
             ? args.execution
             : null,
     ].filter((candidate): candidate is string => candidate !== null);
-    const changed = toPosix(path);
-    return batchWide.some((candidate) => {
-        const target = toPosix(candidate);
-        // A config file is watched by the absolute path it was loaded from, while an
-        // event may name it relatively, so a suffix match is needed - but only on a
-        // whole segment boundary, or `a.json` would be read as a change to
-        // `data.json`.
-        return (
-            target === changed ||
-            target.endsWith(`/${changed}`) ||
-            changed.endsWith(`/${target}`)
-        );
-    });
+    // The loaded config is absolute, but an event can name ./opt.json.
+    const changed = resolve(toPosix(path));
+    return batchWide.some((candidate) => resolve(toPosix(candidate)) === changed);
 }
 
 /** Parameters for {@link inputsToRerender}. */
@@ -2766,10 +2810,14 @@ function isUnderAnyRoot(params: IsUnderAnyRootParams): boolean {
     const { path, roots } = params;
     const candidate = toPosix(path);
     return roots.some((root) => {
-        if (root === '.') return true;
-        const prefix = toPosix(root);
-        return candidate === prefix || candidate.startsWith(`${prefix}/`);
+        const fromRoot = relative(toPosix(root), candidate);
+        return fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`) && !isAbsolute(fromRoot);
     });
+}
+
+/** A glob watches its non-glob prefix, including the working directory for *.json. */
+function globWatchRoots(args: CliArgs): string[] {
+    return args.inputs.filter(hasGlobMagic).map((pattern) => patternRoot(pattern) || '.');
 }
 
 /** Parameters for {@link collectWatchTargets}. */
@@ -2823,12 +2871,7 @@ export function collectWatchTargets(
     const { args, configPath, sources, templateFiles = [] } = params;
     const targets: string[] = [];
 
-    const globPatterns = args.inputs.filter((pattern) => hasGlobMagic(pattern));
-    const roots: string[] = [];
-    for (const pattern of globPatterns) {
-        const root = patternRoot(pattern);
-        roots.push(root === '' ? '.' : root);
-    }
+    const roots = globWatchRoots(args);
     // A cloud assembly is watched whole: its manifests and assets change along with
     // its templates on every `cdk synth`.
     for (const source of sources) {
@@ -2849,11 +2892,8 @@ export function collectWatchTargets(
             targets.push(source.path);
         }
     }
-    // Template files are absolute, so the roots are compared resolved; a `'.'` root would
-    // otherwise cover a `../` DefinitionUri it does not watch.
-    const resolvedRoots = roots.map((root) => resolve(root));
     for (const file of templateFiles) {
-        if (!isUnderAnyRoot({ path: resolve(file), roots: resolvedRoots })) {
+        if (!isUnderAnyRoot({ path: file, roots })) {
             targets.push(file);
         }
     }
@@ -2891,6 +2931,10 @@ interface RenderResolvedBatchParams {
      * picked up even if its own watch event was missed.
      */
     only: string[] | null;
+    /** The first --watch pass records what it reads until the watches open. */
+    readText?: (path: string) => string;
+    /** Only files successfully written by this watch may be excluded from later globs. */
+    watchOutputs?: Set<string>;
 }
 
 /** What one resolve-and-render pass produced. */
@@ -2926,7 +2970,8 @@ interface RenderResolvedBatchResult {
 async function renderResolvedBatch(
     params: RenderResolvedBatchParams,
 ): Promise<RenderResolvedBatchResult> {
-    const { args, cache, onTemplateFileRead, only } = params;
+    const { args, cache, onTemplateFileRead, only, readText = readTextFile, watchOutputs } =
+        params;
     /** Returned alongside every early exit so a failed pass still says what to watch. */
     const watchTargets: string[] = [];
 
@@ -2942,6 +2987,7 @@ async function renderResolvedBatch(
             onWarning: ({ message }) => {
                 process.stderr.write(`warning: ${message}\n`);
             },
+            readText,
             startDir: process.cwd(),
         });
         configFile = loaded?.config ?? null;
@@ -3115,6 +3161,9 @@ async function renderResolvedBatch(
         try {
             const expanded = expandInputs({
                 cwd: process.cwd(),
+                excludeMatch: watchOutputs?.size
+                    ? (path) => watchOutputs.has(watchOutputKey(path))
+                    : undefined,
                 patterns: args.inputs,
             });
             for (const path of expanded) {
@@ -3305,9 +3354,7 @@ async function renderResolvedBatch(
     let theme: ThemeOption = options.theme;
     if (!args.check && args.themeFile !== null) {
         try {
-            const parsed: unknown = JSON.parse(
-                stripBom(readFileSync(resolve(args.themeFile), 'utf-8')),
-            );
+            const parsed: unknown = JSON.parse(stripBom(readText(args.themeFile)));
             if (
                 typeof parsed !== 'object' ||
                 parsed === null ||
@@ -3350,7 +3397,7 @@ async function renderResolvedBatch(
                       }),
                       flag: '--diff',
                   })
-                : stripBom(readFileSync(resolve(args.diff), 'utf-8'));
+                : stripBom(readText(args.diff));
         } catch (error) {
             const message =
                 error instanceof Error ? error.message : String(error);
@@ -3376,7 +3423,7 @@ async function renderResolvedBatch(
         try {
             historySource =
                 executionArn === null
-                    ? readFileSync(resolve(args.execution), 'utf-8')
+                    ? readText(args.execution)
                     : JSON.stringify({
                           events: await fetchExecutionHistoryForArn({
                               arn: executionArn,
@@ -3401,6 +3448,10 @@ async function renderResolvedBatch(
     // directory rather than its matches, so a file created later fires an event too.
     watchTargets.push(...collectWatchTargets({ args, configPath, sources }));
 
+    // A directory event can name dir/b.json for a literal ./dir/b.json. Normalise
+    // only for matching, keeping the original source and its planned output together.
+    const inputKey = (path: string): string => resolve(toPosix(path));
+    const wanted = only === null ? null : new Set(only.map(inputKey));
     const work: Array<{ outputPath: string | null; source: CliInputSource }> =
         sources
             .map((source, index) => ({
@@ -3408,17 +3459,10 @@ async function renderResolvedBatch(
                     planned === null ? args.output : planned[index].output,
                 source,
             }))
-            // `--watch` re-renders the file that changed, not the whole batch.
-            // Both sides are normalised: `fs.watch` reports a backslash-separated
-            // path on Windows while `expandInputs` produced a forward-slash one, so
-            // comparing them raw matched nothing and a change was reported but never
-            // rendered.
-            .filter((item) => {
-                if (only === null) return true;
-                if (item.source.kind !== 'file') return false;
-                const wanted = only.map((path) => toPosix(path));
-                return wanted.includes(toPosix(item.source.path));
-            });
+            .filter(
+                ({ source }) =>
+                    wanted === null || (source.kind === 'file' && wanted.has(inputKey(source.path))),
+            );
 
     // The fallback the `--watch` path assumed existed. `only` can name something that
     // is not an input at all: `fs.watch` is documented to report a `null` filename,
@@ -3491,13 +3535,20 @@ async function renderResolvedBatch(
             onTemplateFileRead: recordTemplateFileRead,
             options,
             outputPath: item.outputPath,
+            readText,
             reportStatic: true,
             source: item.source,
             templateFileCache: null,
             theme,
             writeAtomically: false,
         });
-        if (code !== EXIT_OK) worstCode = code;
+        if (code !== EXIT_OK) {
+            worstCode = code;
+        } else if (item.outputPath !== null) {
+            // A planned -o can itself be an input. Record it only after writing,
+            // when even a symlink to a newly created output can be resolved.
+            watchOutputs?.add(watchOutputKey(item.outputPath));
+        }
     }
     if (checkReport !== null) {
         process.stdout.write(`${JSON.stringify({ files: checkReport })}\n`);
@@ -3578,7 +3629,7 @@ async function runFollow(params: RunFollowParams): Promise<number> {
     let definitionText: string;
     let client: SFNClient;
     try {
-        definitionText = await loadSource(source);
+        definitionText = await loadSource({ source });
         client = await createSfnClient({
             flag: '--execution',
             region: arn.region,
