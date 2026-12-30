@@ -6466,19 +6466,84 @@ describe('--watch', () => {
         }
     });
 
+    const linkOutput = (target: string, link: string): boolean => {
+        try {
+            symlinkSync(target, link);
+            return true;
+        } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (process.platform === 'win32' && code === 'EPERM') return false;
+            throw error;
+        }
+    };
+
+    it.for(['direct', 'symlink'])('keeps both glob inputs intact when -o names one: %s (#773)', async (mode, context) => {
+        const first = join(tempDir, 'a.asl.json');
+        const second = join(tempDir, 'b.asl.json');
+        const output = mode === 'direct' ? second : join(tempDir, 'link.svg');
+        const original = Buffer.from(passMachine('Second'));
+        writeFileSync(first, passMachine('First'));
+        writeFileSync(second, original);
+        if (output !== second && !linkOutput(second, output)) {
+            context.skip('Creating a symlink requires Windows Developer Mode or privileges');
+        }
+
+        // A regression would enter the watch loop instead of rejecting the batch.
+        saveBeforeWatch(() => process.emit('SIGINT'));
+        const code = await run([join(tempDir, '*.asl.json'), '--watch', '-o', output]);
+        expect(readFileSync(first)).toEqual(Buffer.from(passMachine('First')));
+        expect(readFileSync(second)).toEqual(original);
+        expect(code).toBe(2);
+        expect(errors.join('')).toContain('-o takes a single output file');
+    });
+
+    it('redraws a glob match and a ./ literal saved in one burst (#773)', async () => {
+        const first = join(tempDir, 'a.asl.json');
+        const second = join(tempDir, 'b.json');
+        const stable = join(tempDir, 'c.asl.json');
+        const out = join(tempDir, 'out');
+        writeFileSync(first, passMachine('First'));
+        writeFileSync(second, passMachine('Second'));
+        writeFileSync(stable, passMachine('Stable'));
+        const watch = vi.fn<cliWatch.WatchFactory>(() => ({ close: vi.fn() }));
+        const factory = vi.spyOn(cliWatch, 'createFsWatchFactory').mockReturnValue(watch);
+        vi.useFakeTimers();
+        const watching = run([
+            join(tempDir, '*.asl.json'),
+            `${tempDir}/./b.json`,
+            '--watch',
+            '--out-dir',
+            out,
+        ]);
+        try {
+            await vi.advanceTimersByTimeAsync(500);
+            expect(watch).toHaveBeenCalledTimes(1);
+            const { onEvent } = watch.mock.calls[0][0];
+            writeFileSync(first, passMachine('UpdatedA'));
+            writeFileSync(second, passMachine('UpdatedB'));
+            // No event for c: a full redraw would pick this edit up too.
+            writeFileSync(stable, passMachine('Unreported'));
+            onEvent({ path: first });
+            onEvent({ path: second });
+            await vi.advanceTimersByTimeAsync(500);
+            expect(readFileSync(join(out, 'a.svg'), 'utf-8')).toContain('UpdatedA');
+            expect(readFileSync(join(out, 'b.svg'), 'utf-8')).toContain('UpdatedB');
+            expect(readFileSync(join(out, 'c.svg'), 'utf-8')).toContain('Stable');
+        } finally {
+            factory.mockRestore();
+            vi.useRealTimers();
+            process.emit('SIGINT');
+            expect(await watching).toBe(0);
+        }
+    });
+
     it.for(['direct', 'symlink', 'wide glob'])('ignores only the SVG output under a glob: %s (#773)', async (mode, context) => {
         const input = join(tempDir, 'live.svg.asl.json');
         const output = join(tempDir, 'live.svg');
         const destination = mode === 'symlink' ? join(tempDir, 'link.svg') : output;
         const pattern = join(tempDir, mode === 'wide glob' ? '*' : '*.asl.json');
-        if (mode === 'symlink') {
-            try {
-                symlinkSync(output, destination);
-            } catch (error) {
-                const code = (error as NodeJS.ErrnoException).code;
-                if (process.platform !== 'win32' || code !== 'EPERM') throw error;
-                context.skip('Creating a symlink requires Windows Developer Mode or privileges');
-            }
+        if (mode === 'symlink' && !linkOutput(output, destination)) {
+            context.skip('Creating a symlink requires Windows Developer Mode or privileges');
         }
         writeFileSync(input, passMachine('Initial'));
         saveBeforeWatch(() => writeFileSync(input, passMachine('First')));

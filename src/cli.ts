@@ -2599,7 +2599,6 @@ async function runWatch(params: RunWatchParams): Promise<number> {
 
     const globRoots = globWatchRoots(args);
     const outputs = new Set<string>();
-    if (globRoots.length > 0 && args.output !== null) outputs.add(watchOutputKey(args.output));
     const batch = {
         args,
         cache,
@@ -2933,7 +2932,7 @@ interface RenderResolvedBatchParams {
     only: string[] | null;
     /** The first --watch pass records what it reads until the watches open. */
     readText?: (path: string) => string;
-    /** Absolute output paths to ignore when watching a glob recursively. */
+    /** Only files successfully written by this watch may be excluded from later globs. */
     watchOutputs?: Set<string>;
 }
 
@@ -3448,6 +3447,10 @@ async function renderResolvedBatch(
     // directory rather than its matches, so a file created later fires an event too.
     watchTargets.push(...collectWatchTargets({ args, configPath, sources }));
 
+    // A directory event can name dir/b.json for a literal ./dir/b.json. Normalise
+    // only for matching, keeping the original source and its planned output together.
+    const inputKey = (path: string): string => resolve(toPosix(path));
+    const wanted = only === null ? null : new Set(only.map(inputKey));
     const work: Array<{ outputPath: string | null; source: CliInputSource }> =
         sources
             .map((source, index) => ({
@@ -3455,17 +3458,10 @@ async function renderResolvedBatch(
                     planned === null ? args.output : planned[index].output,
                 source,
             }))
-            // `--watch` re-renders the file that changed, not the whole batch.
-            // Both sides are normalised: `fs.watch` reports a backslash-separated
-            // path on Windows while `expandInputs` produced a forward-slash one, so
-            // comparing them raw matched nothing and a change was reported but never
-            // rendered.
-            .filter((item) => {
-                if (only === null) return true;
-                if (item.source.kind !== 'file') return false;
-                const wanted = only.map((path) => toPosix(path));
-                return wanted.includes(toPosix(item.source.path));
-            });
+            .filter(
+                ({ source }) =>
+                    wanted === null || (source.kind === 'file' && wanted.has(inputKey(source.path))),
+            );
 
     // The fallback the `--watch` path assumed existed. `only` can name something that
     // is not an input at all: `fs.watch` is documented to report a `null` filename,
@@ -3545,13 +3541,13 @@ async function renderResolvedBatch(
             theme,
             writeAtomically: false,
         });
-        if (code !== EXIT_OK) worstCode = code;
-    }
-    // Resolve after writing: a symlink can point at an SVG this pass just created.
-    if (watchOutputs !== undefined) {
-        watchOutputs.clear();
-        if (args.output !== null) watchOutputs.add(watchOutputKey(args.output));
-        for (const { output } of planned ?? []) watchOutputs.add(watchOutputKey(output));
+        if (code !== EXIT_OK) {
+            worstCode = code;
+        } else if (item.outputPath !== null) {
+            // A planned -o can itself be an input. Record it only after writing,
+            // when even a symlink to a newly created output can be resolved.
+            watchOutputs?.add(watchOutputKey(item.outputPath));
+        }
     }
     if (checkReport !== null) {
         process.stdout.write(`${JSON.stringify({ files: checkReport })}\n`);
