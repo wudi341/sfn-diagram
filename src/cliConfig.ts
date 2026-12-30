@@ -219,6 +219,8 @@ export interface LoadCliConfigParams {
      * message naming the key and the file. `$schema` and `commentGitlab` never warn.
      */
     onWarning?: (params: { message: string }) => void;
+    /** Lets --watch record the config text even when parsing it fails. */
+    readText?: (path: string) => string;
     /** Directory the search starts from when `explicitPath` is `null`. */
     startDir: string;
 }
@@ -1074,7 +1076,7 @@ export function validateCliConfig(params: ValidateCliConfigParams): CliConfig {
 /** Parameters for {@link readConfigFile}. */
 type ReadConfigFileParams = Pick<
     LoadCliConfigParams,
-    'explicitPath' | 'startDir'
+    'explicitPath' | 'readText' | 'startDir'
 >;
 
 /**
@@ -1102,7 +1104,7 @@ function readConfigFile(
 
     let source: string;
     try {
-        source = readFileSync(path, 'utf-8');
+        source = params.readText?.(path) ?? readFileSync(path, 'utf-8');
     } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         throw new CliConfigError(`Cannot read config file ${path}: ${reason}`);
@@ -1144,6 +1146,7 @@ function readConfigFile(
  * @param params.explicitPath - Path from `--config`, or `null` to search
  * @param params.onWarning - Called once per unknown top-level key, before any field is
  *   validated
+ * @param params.readText - Optional reader for the resolved config path
  * @param params.startDir - Directory the search starts from
  *
  * @returns The config and the file it came from, or `null` when there is no config.

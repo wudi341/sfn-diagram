@@ -6376,6 +6376,100 @@ describe('--watch', () => {
     /** A one-state ASL definition, so a test can tell which version was rendered. */
     const passMachine = (state: string): string =>
         JSON.stringify({ StartAt: state, States: { [state]: { End: true, Type: 'Pass' } } });
+
+    // The announcement follows the render but precedes the first fs.watch. Saving
+    // synchronously here makes the race reproducible without relying on event timing.
+    const saveBeforeWatch = (save: () => void): void => {
+        stderrSpy.mockImplementation((chunk: unknown) => {
+            errors.push(String(chunk));
+            if (String(chunk).startsWith('watching ')) save();
+            return true;
+        });
+    };
+
+    const history = (name: string): string =>
+        JSON.stringify({
+            events: [
+                { id: 1, type: 'PassStateEntered', stateEnteredEventDetails: { name } },
+                { id: 2, type: 'PassStateExited', stateExitedEventDetails: { name } },
+            ],
+        });
+
+    it.each([
+        ['input', passMachine('First'), passMachine('Second'), 'Second'],
+        ['glob', passMachine('First'), passMachine('Second'), 'Second'],
+        ['--config', '{}', '{"theme":{"background":"#abcdef"}}', '#abcdef'],
+        ['--theme', '{}', '{"background":"#abcdef"}', '#abcdef'],
+        ['--diff', passMachine('First'), passMachine('Removed'), 'Removed'],
+        ['--execution', history('Other'), history('First'), '#c8e6c9'],
+    ])('picks up a save to %s during watch startup (#773)', async (flag, before, after, marker) => {
+        const input = join(tempDir, 'live.asl.json');
+        const output = join(tempDir, 'live.svg');
+        const source = flag === 'glob' ? join(tempDir, '*.asl.json') : input;
+        const file = flag.startsWith('--') ? join(tempDir, 'option.json') : input;
+        const options = file === input ? [] : [flag, file];
+        if (file !== input) writeFileSync(input, passMachine('First'));
+        writeFileSync(file, before);
+        let initial = '';
+        saveBeforeWatch(() => {
+            initial = readFileSync(output, 'utf-8');
+            writeFileSync(file, after);
+        });
+
+        vi.useFakeTimers();
+        const watching = run([source, '--watch', '-o', output, ...options]);
+        try {
+            await vi.advanceTimersByTimeAsync(500);
+            expect(initial).toContain('<svg');
+            expect(initial).not.toContain(marker);
+            expect(readFileSync(output, 'utf-8')).toContain(marker);
+            const changes = () => errors.filter((line) => line.endsWith(' changed\n'));
+            expect(changes()).toHaveLength(1);
+            if (file === input) {
+                vi.useRealTimers();
+                writeFileSync(input, passMachine('Third'));
+                await waitFor(() => readFileSync(output, 'utf-8').includes('Third'));
+                // The glob covers the SVG too. Its write must not start another pass.
+                expect(changes().every((line) => line.includes('live.asl.json'))).toBe(true);
+            }
+        } finally {
+            vi.useRealTimers();
+            process.emit('SIGINT');
+            expect(await watching).toBe(0);
+        }
+    });
+
+    it.each(['First', 'Second'])('rechecks only changed glob matches after saving %s (#773)', async (state) => {
+        const live = join(tempDir, 'live.asl.json');
+        const stable = join(tempDir, 'stable.asl.json');
+        writeFileSync(live, passMachine('First'));
+        writeFileSync(stable, '\uFEFF' + passMachine('Stable'));
+        saveBeforeWatch(() => writeFileSync(live, passMachine(state)));
+
+        vi.useFakeTimers();
+        const watching = run([
+            join(tempDir, '*.asl.json'),
+            '--watch',
+            '--check',
+            '--check-format',
+            'json',
+        ]);
+        try {
+            await vi.advanceTimersByTimeAsync(500);
+            if (state === 'First') {
+                expect(stdoutSpy).toHaveBeenCalledTimes(1);
+            } else {
+                expect(stdoutSpy).toHaveBeenCalledTimes(2);
+                const second = JSON.parse(String(stdoutSpy.mock.calls[1][0]));
+                expect(second.files).toEqual([expect.objectContaining({ file: toPosix(live) })]);
+            }
+        } finally {
+            vi.useRealTimers();
+            process.emit('SIGINT');
+            expect(await watching).toBe(0);
+        }
+    });
+
     /** A SAM template whose definition lives in `definitionUri`. */
     const samTemplate = (definitionUri: string): string =>
         [
