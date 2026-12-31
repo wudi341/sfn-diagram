@@ -2706,8 +2706,12 @@ async function runWatch(params: RunWatchParams): Promise<number> {
                 // A recursive watch never opens a separate watch for each match.
                 // Report the changed files, not the root, to keep the batch selective.
                 const roots = [resolve(target)];
-                for (const [file, { path }] of startupReads) {
+                // A template's DefinitionUri can be covered by this root too, and
+                // the same file can also be a direct input. Check it only once.
+                const files = new Set([...startupReads.keys(), ...templateFileTexts.keys()]);
+                for (const file of files) {
                     if (!isUnderAnyRoot({ path: file, roots })) continue;
+                    const path = startupReads.get(file)?.path ?? file;
                     if (hasChangedSinceRead({ target: path })) onEvent({ path });
                 }
                 return handle;
